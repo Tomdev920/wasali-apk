@@ -1,0 +1,611 @@
+name: Build APK
+
+run-name: build-${{ inputs.build_id }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_id:
+        description: Build id sent by the web page
+        required: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: apk-build
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Validate the build id
+        env:
+          BUILD_ID_IN: ${{ inputs.build_id }}
+        run: |
+          LOGF=/tmp/apkforge.log
+          echo "=== step: Validate the build id ===" >> "$LOGF"
+          exec > >(tee -a "$LOGF") 2>&1
+          set -euo pipefail
+          case "$BUILD_ID_IN" in
+            ''|*[!A-Za-z0-9_-]*)
+              echo "::error::Invalid build id: only letters, digits, - and _ are allowed."
+              exit 1
+              ;;
+          esac
+          if [ "${#BUILD_ID_IN}" -gt 64 ]; then
+            echo "::error::Invalid build id: longer than 64 characters."
+            exit 1
+          fi
+          echo "BUILD_ID=$BUILD_ID_IN" >> "$GITHUB_ENV"
+          echo "Build id: $BUILD_ID_IN"
+
+      - name: Fetch uploaded project
+        run: |
+          LOGF=/tmp/apkforge.log
+          echo "=== step: Fetch uploaded project ===" >> "$LOGF"
+          exec > >(tee -a "$LOGF") 2>&1
+          set -euo pipefail
+          git fetch --depth=1 -q origin dist
+          if git show "FETCH_HEAD:upload/${BUILD_ID}.zip" > /tmp/project.zip 2>/dev/null; then
+            echo "Upload: upload/${BUILD_ID}.zip"
+          elif git show "FETCH_HEAD:project.zip" > /tmp/project.zip 2>/dev/null; then
+            echo "::warning::This build came from a page that still uploads to the old path (project.zip). The build itself is fine; reload the page so the next one uses its own upload."
+            echo "Upload: project.zip (legacy path)"
+          else
+            echo "::error::No uploaded project found for this build on the dist branch. Start the build again from the page."
+            exit 1
+          fi
+          if git show "FETCH_HEAD:upload/${BUILD_ID}.png" > /tmp/icon.tmp 2>/dev/null; then
+            mv /tmp/icon.tmp /tmp/icon.png
+            echo "Icon: upload/${BUILD_ID}.png"
+            ls -l /tmp/icon.png
+          else
+            rm -f /tmp/icon.tmp
+          fi
+          if git show "FETCH_HEAD:upload/${BUILD_ID}.arm64" >/dev/null 2>&1; then
+            echo "Mode: arm64 only"
+            echo "ARM64_ONLY=true" >> "$GITHUB_ENV"
+          fi
+          ls -l /tmp/project.zip
+          rm -rf work && mkdir -p work
+          unzip -q /tmp/project.zip -d work
+          ROOT="$(dirname "$(find work -name pubspec.yaml -not -path '*/.git/*' | head -n1)")"
+          if [ -z "$ROOT" ] || [ ! -f "$ROOT/pubspec.yaml" ]; then
+            echo "::error::The uploaded zip has no pubspec.yaml, so it is not a Flutter project."
+            exit 1
+          fi
+          echo "PROJECT_ROOT=$GITHUB_WORKSPACE/$ROOT" >> "$GITHUB_ENV"
+          echo "Project root: $ROOT"
+
+      - name: Choose the Flutter version for this project
+        id: pick
+        run: |
+          LOGF=/tmp/apkforge.log
+          echo "=== step: Choose the Flutter version for this project ===" >> "$LOGF"
+          exec > >(tee -a "$LOGF") 2>&1
+          set -euo pipefail
+          cd "$PROJECT_ROOT"
+          python3 - <<'PY' > /tmp/pick.txt
+          import json, re, os, urllib.request
+
+          def parse(v):
+              nums = [int(x) for x in re.findall(r'\d+', v or '')][:3]
+              while len(nums) < 3:
+                  nums.append(0)
+              return tuple(nums)
+
+          pubspec = open('pubspec.yaml', encoding='utf-8').read()
+          block = ''
+          m = re.search(r'^environment:[ \t]*\n((?:[ \t]+.*\n|\s*\n)*)', pubspec, re.M)
+          if m:
+              block = m.group(1)
+          m2 = re.search(r'^[ \t]+sdk:[ \t]*([^#\n]+)', block, re.M)
+          constraint = m2.group(1).strip().strip('"\'') if m2 else ''
+
+          def allows(version, text):
+              for token in text.replace(',', ' ').split():
+                  token = token.strip()
+                  if not token:
+                      continue
+                  if token.startswith('^'):
+                      base = parse(token[1:])
+                      if not (version >= base and version[0] == base[0]):
+                          return False
+                  elif token.startswith('>='):
+                      if not version >= parse(token[2:]):
+                          return False
+                  elif token.startswith('<='):
+                      if not version <= parse(token[2:]):
+                          return False
+                  elif token.startswith('>'):
+                      if not version > parse(token[1:]):
+                          return False
+                  elif token.startswith('<'):
+                      if not version < parse(token[1:]):
+                          return False
+              return True
+
+          url = 'https://storage.googleapis.com/flutter_infra_release/releases/releases_linux.json'
+          data = json.load(urllib.request.urlopen(url, timeout=60))
+          releases = [r for r in data['releases']
+                      if r.get('channel') == 'stable' and r.get('dart_sdk_version')]
+          releases.sort(key=lambda r: r.get('release_date', ''), reverse=True)
+          newest = releases[0]
+
+          chosen, why = newest, 'no Dart SDK constraint in pubspec.yaml, so current stable'
+          if constraint:
+              matches = [r for r in releases if allows(parse(r['dart_sdk_version']), constraint)]
+              if matches:
+                  chosen = matches[0]
+                  why = 'pubspec.yaml asks for Dart %s' % constraint
+              else:
+                  why = 'no stable Flutter matches Dart %s, so current stable' % constraint
+
+          fallback = ''
+          if constraint and len(matches) > 1:
+              fallback = matches[-1]
+          ladder = []
+          if constraint and matches:
+              n = len(matches)
+              seen = set()
+              for i in (n // 4, n // 2, (3 * n) // 4, n - 1):
+                  v = matches[i]['version']
+                  if v not in seen:
+                      seen.add(v)
+                      ladder.append(v)
+          open(os.environ['GITHUB_WORKSPACE'] + '/.flutter-matches', 'w').write(chr(10).join(m['version'] for m in matches))
+          print(chosen['version'])
+          print(chosen['dart_sdk_version'])
+          print(why)
+          print(fallback['version'] if fallback else '')
+          print(','.join(ladder))
+          PY
+          VERSION="$(sed -n 1p /tmp/pick.txt)"
+          DART="$(sed -n 2p /tmp/pick.txt)"
+          WHY="$(sed -n 3p /tmp/pick.txt)"
+          FALLBACK="$(sed -n 4p /tmp/pick.txt)"
+          echo "Flutter $VERSION (Dart $DART) because $WHY"
+          if [ -n "$FALLBACK" ]; then
+            echo "Older Flutter kept as a fallback if a dependency does not compile: $FALLBACK"
+          fi
+          echo "flutter_version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "fallback_version=$FALLBACK" >> "$GITHUB_OUTPUT"
+          echo "fallback_versions=$(sed -n 5p /tmp/pick.txt)" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ steps.pick.outputs.flutter_version }}
+          channel: stable
+          cache: true
+
+      - name: Prepare the uploaded app icon
+        run: |
+          LOGF=/tmp/apkforge.log
+          echo "=== step: Prepare the uploaded app icon ===" >> "$LOGF"
+          exec > >(tee -a "$LOGF") 2>&1
+          set -euo pipefail
+          [ -f /tmp/icon.png ] || { echo "No icon uploaded; the project's own icon is left alone"; exit 0; }
+          sudo apt-get update -qq >/dev/null 2>&1 || true
+          sudo apt-get install -y -qq imagemagick >/dev/null 2>&1 || true
+          W="$(identify -format '%w' /tmp/icon.png)"
+          H="$(identify -format '%h' /tmp/icon.png)"
+          if [ "$W" != "$H" ]; then
+            echo "::error::The uploaded icon is not square ($W x $H)."
+            exit 1
+          fi
+          IM=convert
+          command -v convert >/dev/null 2>&1 || IM=magick
+          RESOUT=/tmp/icon/res
+          rm -rf /tmp/icon && mkdir -p "$RESOUT"
+          for PAIR in mdpi:48:108 hdpi:72:162 xhdpi:96:216 xxhdpi:144:324 xxxhdpi:192:432; do
+            D="${PAIR%%:*}"; REST="${PAIR#*:}"; S="${REST%%:*}"; F="${REST##*:}"
+            mkdir -p "$RESOUT/mipmap-$D"
+            "$IM" /tmp/icon.png -resize "${S}x${S}" -strip "$RESOUT/mipmap-$D/ic_launcher.png"
+            cp "$RESOUT/mipmap-$D/ic_launcher.png" "$RESOUT/mipmap-$D/ic_launcher_round.png"
+            INNER=$(( F * 66 / 100 ))
+            "$IM" /tmp/icon.png -resize "${INNER}x${INNER}" -background none -gravity center -extent "${F}x${F}" -strip "$RESOUT/mipmap-$D/ic_launcher_foreground.png"
+          done
+          mkdir -p "$RESOUT/mipmap-anydpi-v26" "$RESOUT/values"
+          printf '%s\n' '<?xml version="1.0" encoding="utf-8"?>' '<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">' '    <background android:drawable="@color/ic_launcher_background"/>' '    <foreground android:drawable="@mipmap/ic_launcher_foreground"/>' '</adaptive-icon>' > "$RESOUT/mipmap-anydpi-v26/ic_launcher.xml"
+          cp "$RESOUT/mipmap-anydpi-v26/ic_launcher.xml" "$RESOUT/mipmap-anydpi-v26/ic_launcher_round.xml"
+          printf '%s\n' '<?xml version="1.0" encoding="utf-8"?>' '<resources>' '    <color name="ic_launcher_background">#FFFFFF</color>' '</resources>' > "$RESOUT/values/ic_launcher_background.xml"
+          printf '%s\n' 'set -e' 'RES="$PROJECT_ROOT/android/app/src/main/res"' 'mkdir -p "$RES"' 'cp -R /tmp/icon/res/. "$RES/"' > /tmp/apply_icon.sh
+          chmod +x /tmp/apply_icon.sh
+          echo "Icon prepared for every density plus an adaptive icon"
+
+      - name: Build release APK
+        run: |
+          LOGF=/tmp/apkforge.log
+          echo "=== step: Build release APK ===" >> "$LOGF"
+          exec > >(tee -a "$LOGF") 2>&1
+          set -euo pipefail
+          cd "$PROJECT_ROOT"
+          NAME="$(grep -m1 '^name:' pubspec.yaml | sed 's/^name:[[:space:]]*//' | tr -d "\"'" | tr -d '\r')"
+          [ -n "$NAME" ] || NAME="flutter_app"
+          flutter --version
+          if [ ! -d android ]; then
+            echo "The zip has no android/ folder, generating one with the chosen Flutter"
+            flutter create --platforms=android --project-name "$NAME" .
+            if [ -f /tmp/apply_icon.sh ]; then bash /tmp/apply_icon.sh; fi
+          fi
+          flutter pub get
+          set +e
+          FLAGS=""
+          if [ "${ARM64_ONLY:-false}" = "true" ]; then FLAGS="--target-platform android-arm64"; fi
+          echo "Build flags: ${FLAGS:-none}"
+          flutter build apk --release $FLAGS 2>&1 | tee /tmp/build1.log
+          STATUS=${PIPESTATUS[0]}
+          set -e
+          if [ "$STATUS" -eq 0 ]; then
+            echo "PATH=project: built with the project's own android/ folder"
+            touch "$GITHUB_WORKSPACE/.build-ok"
+            exit 0
+          fi
+          if grep -q "No such file or directory" /tmp/build1.log && grep -q "Error when reading" /tmp/build1.log; then
+            echo "::notice::A file is imported with a different letter case than the file on disk; trying a case repair first."
+            touch "$GITHUB_WORKSPACE/.case-repair"
+            exit 0
+          fi
+
+          if grep -qiE '\.dart:[0-9]+:[0-9]+: ?([Ee]rror|error)|Target kernel_snapshot failed|Compilation failed' /tmp/build1.log; then
+            echo "::error::The Dart code itself does not compile, so this is a problem in the project and regenerating the Android folder cannot fix it. See the errors above."
+            exit "$STATUS"
+          fi
+          if grep -qiE 'BUILD FAILED|FAILURE: Build failed|Execution failed for task|Gradle task .* failed with exit code|gradle version|Android Gradle Plugin|Language version|requires Gradle|minimum supported version|compileSdk|minSdk|app_plugin_loader|plugins block' /tmp/build1.log; then
+            echo "::notice::The build failed on the Gradle side, which usually means the project's android/ folder does not match the chosen Flutter; regenerating it from templates and retrying once"
+            if [ -d android ]; then mv android "/tmp/android-original-$$"; fi
+            flutter create --platforms=android --project-name "$NAME" .
+            if [ -f /tmp/apply_icon.sh ]; then bash /tmp/apply_icon.sh; fi
+            flutter pub get
+            set +e
+            flutter build apk --release $FLAGS 2>&1 | tee /tmp/build2.log
+            STATUS2=${PIPESTATUS[0]}
+            set -e
+            if [ "$STATUS2" -eq 0 ]; then
+              echo "PATH=regenerated: built after regenerating android/ from the chosen Flutter templates"
+              touch "$GITHUB_WORKSPACE/.build-ok"
+              exit 0
+            fi
+            if grep -q "No such file or directory" /tmp/build2.log && grep -q "Error when reading" /tmp/build2.log; then
+              echo "::notice::After regenerating android/ the code imports a file that is missing on disk; checking whether it is a letter-case problem in the project or a file the package version does not contain."
+              touch "$GITHUB_WORKSPACE/.case-repair2"
+              exit 0
+            fi
+            FALLBACK_VERSION="$(sed -n 4p /tmp/pick.txt 2>/dev/null || true)"
+            if [ -n "$FALLBACK_VERSION" ] && grep -qiE '\.pub-cache|package:[^ ]*:[0-9]+:[0-9]+: ?[Ee]rror' /tmp/build2.log; then
+              echo "::notice::The build now fails inside a dependency, which usually means the package is too old for the chosen Flutter. Retrying once with the oldest Flutter that still satisfies the project's Dart constraint."
+              sed -n 5p /tmp/pick.txt > "$GITHUB_WORKSPACE/.ladder"
+              touch "$GITHUB_WORKSPACE/.retry-older"
+              exit 0
+            fi
+            echo "::error::The build failed after regenerating android/; see the log above."
+            exit "$STATUS2"
+          else
+            echo "::error::The build failed for a reason unrelated to the Android toolchain; see the log above"
+            exit "$STATUS"
+          fi
+
+      - name: Repair case-mismatched file names
+        if: ${{ hashFiles('.case-repair') != '' || hashFiles('.case-repair2') != '' }}
+        run: |
+          LOGF=/tmp/apkforge.log
+          echo "=== step: Repair case-mismatched file names ===" >> "$LOGF"
+          exec > >(tee -a "$LOGF") 2>&1
+          set -uo pipefail
+          cd "$PROJECT_ROOT"
+          python3 "$GITHUB_WORKSPACE/scripts/case_repair.py" /tmp/build1.log /tmp/build2.log
+          FIXED="$(grep -c . /tmp/case-fixed.txt 2>/dev/null || true)"
+          MISSING="$(grep -c . /tmp/case-missing.txt 2>/dev/null || true)"
+          echo "Renamed: ${FIXED:-0}  Unresolved: ${MISSING:-0}"
+          if [ "${MISSING:-0}" -gt 0 ]; then
+            while read -r p || [ -n "$p" ]; do
+              [ -n "$p" ] || continue
+              echo "CASE_MISMATCH_UNRESOLVED: $p"
+              echo "::error::The project imports a file that does not exist under that name, and no single file differs from it only by letter case. Fix the file name or the import in the project: $p"
+            done < /tmp/case-missing.txt
+            exit 1
+          fi
+          PKG="$(grep -c . /tmp/case-package.txt 2>/dev/null || true)"
+          if [ "${PKG:-0}" -gt 0 ]; then
+            while IFS="$(printf '\t')" read -r pkg path || [ -n "$pkg" ]; do
+              [ -n "$pkg" ] || continue
+              echo "CASE_IN_PACKAGE: $pkg $path"
+              echo "::error::The project imports a file inside package $pkg that this version of the package does not contain: $path. That is a mismatch between the import and the package version, not a file name in the project. Import the package public library instead, or use a package version that contains that file."
+            done < /tmp/case-package.txt
+            exit 1
+          fi
+          if [ "${FIXED:-0}" -gt 0 ]; then
+            echo "CASE_REPAIRED=1" >> "$GITHUB_ENV"
+            echo "Renamed ${FIXED} file(s) to the spelling the code imports; rebuilding once."
+          fi
+          exit 0
+
+
+      - name: Rebuild after the case repair
+        if: ${{ env.CASE_REPAIRED == '1' }}
+        run: |
+          LOGF=/tmp/apkforge.log
+          echo "=== step: Rebuild after the case repair ===" >> "$LOGF"
+          exec > >(tee -a "$LOGF") 2>&1
+          set -uo pipefail
+          cd "$PROJECT_ROOT"
+          export PATH="$PROJECT_ROOT:$PATH"
+          FLAGS=""
+          if [ "${ARM64_ONLY:-false}" = "true" ]; then FLAGS="--target-platform android-arm64"; fi
+          echo "Build flags: ${FLAGS:-none}"
+          flutter build apk --release $FLAGS 2>&1 | tee /tmp/build3.log
+          STATUS=${PIPESTATUS[0]}
+          if [ "$STATUS" -eq 0 ]; then
+            echo "PATH=case-repaired: built after renaming files to the case the code imports"
+            touch "$GITHUB_WORKSPACE/.build-ok"
+            exit 0
+          fi
+          echo "::error::The build still fails after renaming files to the imported letter case; see the log above."
+          exit "$STATUS"
+
+
+      - name: Retry with a bisected Flutter version
+        if: ${{ hashFiles('.retry-older') != '' }}
+        run: |
+          LOGF=/tmp/apkforge.log
+          echo "=== step: Retry with a bisected Flutter version ===" >> "$LOGF"
+          exec > >(tee -a "$LOGF") 2>&1
+          set -euo pipefail
+          cd "$PROJECT_ROOT"
+          NAME="$(awk '/^name:/{print $2; exit}' pubspec.yaml | tr -d '\r')"
+          [ -n "$NAME" ] || NAME="flutter_app"
+          FLAGS=""
+          if [ "${ARM64_ONLY:-false}" = "true" ]; then FLAGS="--target-platform android-arm64"; fi
+          echo "Free disk before the retry:"
+          df -Pk / /tmp | sed -n '1,3p' || true
+          rm -rf /opt/hostedtoolcache/flutter || true
+          rm -rf "$HOME/.gradle/caches" "$HOME/.gradle/wrapper" || true
+          rm -rf "$PROJECT_ROOT/build" "$PROJECT_ROOT/android/.gradle" "$PROJECT_ROOT/.dart_tool" || true
+          rm -rf /tmp/flutter.pkg /tmp/flutter-sdk || true
+          AVAIL="$(df -Pk / | awk 'NR==2{print int($4/1024)}')"
+          echo "Free disk after cleanup: ${AVAIL:-0} MB"
+          if [ "${AVAIL:-0}" -lt 4000 ]; then
+            touch "$GITHUB_WORKSPACE/.ladder-nodisk"
+            echo "::error::The retry could not run: only ${AVAIL:-0} MB of disk was left after cleaning up, and a second Flutter SDK plus the Android build needs more. This says nothing about the project. Free disk on the runner and start the build again."
+            exit 1
+          fi
+          BASE="https://storage.googleapis.com/flutter_infra_release/releases"
+          mapfile -t VERSIONS < "$GITHUB_WORKSPACE/.flutter-matches"
+          N=${#VERSIONS[@]}
+          LO=0; HI=$((N - 1)); TRIES=0
+          while [ "$TRIES" -lt 3 ] && [ "$LO" -le "$HI" ]; do
+            MID=$(( (LO + HI) / 2 ))
+            VERSION="${VERSIONS[$MID]}"
+            echo "::notice::Trying Flutter $VERSION (attempt $((TRIES + 1)) of at most 3)"
+            ARCHIVE="$(python3 -c 'import json,sys,urllib.request as u; d=json.load(u.urlopen("https://storage.googleapis.com/flutter_infra_release/releases/releases_linux.json",timeout=60)); print(next((r["archive"] for r in d["releases"] if r.get("version")==sys.argv[1] and r.get("channel")=="stable"), ""))' "$VERSION")"
+            rm -rf /tmp/flutter-sdk /tmp/flutter.pkg
+            curl -fsSL "$BASE/$ARCHIVE" -o /tmp/flutter.pkg
+            case "$ARCHIVE" in
+              *.zip) unzip -q /tmp/flutter.pkg -d /tmp/flutter-sdk ;;
+              *.tar.xz) mkdir -p /tmp/flutter-sdk && tar -xJf /tmp/flutter.pkg -C /tmp/flutter-sdk ;;
+              *) echo "Unknown archive: $ARCHIVE"; HI=$((MID - 1)); TRIES=$((TRIES + 1)); continue ;;
+            esac
+            export PATH="/tmp/flutter-sdk/flutter/bin:$PATH"
+            flutter --version
+            flutter clean || true
+            rm -rf android
+            flutter create --platforms=android --project-name "$NAME" .
+            NDKDIR="$(ls -d /usr/local/lib/android/sdk/ndk/* 2>/dev/null | sort -V | tail -n1 || true)"
+            if [ -n "${NDKDIR:-}" ]; then
+              NDKV="$(basename "$NDKDIR")"
+              echo "Using the NDK already on the runner: $NDKV"
+              sed -i -E "s/ndkVersion *= *.*$/ndkVersion = \"$NDKV\"/" android/app/build.gradle.kts 2>/dev/null || true
+              sed -i -E "s/ndkVersion .*/ndkVersion \"$NDKV\"/" android/app/build.gradle 2>/dev/null || true
+            fi
+            if [ -f /tmp/apply_icon.sh ]; then bash /tmp/apply_icon.sh; fi
+            flutter pub get
+            set +e
+            flutter build apk --release $FLAGS 2>&1 | tee /tmp/build3.log
+            RC=${PIPESTATUS[0]}
+            set -e
+            if [ "$RC" -eq 0 ]; then
+              echo "PATH=ladder: built with Flutter $VERSION"
+              touch "$GITHUB_WORKSPACE/.build-ok"
+              exit 0
+            fi
+            if grep -qi "No space left on device" /tmp/build3.log; then
+              touch "$GITHUB_WORKSPACE/.ladder-nodisk"
+              echo "The runner ran out of disk while building with Flutter $VERSION."
+              break
+            fi
+            if grep -qiE "not defined|is not a type|undefined name|no named parameter" /tmp/build3.log; then
+              echo "Flutter $VERSION is too old for a package; moving to a newer one"
+              HI=$((MID - 1))
+            else
+              echo "Flutter $VERSION is too new or failed otherwise; moving to an older one"
+              LO=$((MID + 1))
+            fi
+            TRIES=$((TRIES + 1))
+          done
+          if [ -f "$GITHUB_WORKSPACE/.ladder-nodisk" ]; then
+            echo "::error::The retry could not reach a verdict: the runner ran out of disk space while installing and building with an older Flutter. This says nothing about the project. Free disk on the runner and start the build again."
+            exit 1
+          fi
+          echo "::error::No Flutter version built this project after bisecting."
+          exit 1
+
+      - name: Upload APK artifact
+        if: ${{ hashFiles('.build-ok') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: apk-${{ inputs.build_id }}
+          path: ${{ env.PROJECT_ROOT }}/build/app/outputs/flutter-apk/*.apk
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Publish APK to dist branch
+        if: ${{ hashFiles('.build-ok') != '' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          APK="$(find "$PROJECT_ROOT/build/app/outputs" -name '*.apk' | head -n1)"
+          [ -n "$APK" ] || { echo "::error::No APK was produced."; exit 1; }
+          BYTES="$(stat -c%s "$APK")"
+          OUT="$(mktemp -d)"
+          cd "$OUT"
+          git init -q .
+          git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          git fetch -q --depth=1 origin dist
+          git checkout -q -B dist FETCH_HEAD
+          ID="$BUILD_ID"
+          mkdir -p upload
+          cp "$APK" "upload/${ID}.apk"
+          cp "$APK" app-release.apk
+          printf '{"build_id":"%s","ok":true,"bytes":%s,"finished":"%s"}\n' \
+            "$ID" "$BYTES" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > status.json
+          rm -f "upload/${ID}.zip" "upload/${ID}.arm64"
+          ORDER=upload/order.txt
+          touch "$ORDER"
+          grep -vx "$ID" "$ORDER" > /tmp/order.tmp || true
+          echo "$ID" >> /tmp/order.tmp
+          tail -n 5 /tmp/order.tmp > "$ORDER"
+          for f in upload/*.apk; do
+            [ -e "$f" ] || continue
+            grep -qx "$(basename "$f" .apk)" "$ORDER" || rm -f "$f"
+          done
+          publish() {
+            git add -A
+            if git diff --cached --quiet; then
+              echo "Nothing new to publish"
+              return 2
+            fi
+            git -c user.name=apk-forge -c user.email=actions@users.noreply.github.com commit -q -m "build ${ID}"
+            git push -q origin dist
+          }
+          if publish; then
+            echo "Pushed"
+          else
+            RC=$?
+            if [ "$RC" -eq 2 ]; then
+              exit 0
+            fi
+            echo "Push was rejected; refreshing dist and trying again"
+            for attempt in 2 3; do
+              sleep $((attempt * 3))
+              git fetch -q --depth=1 origin dist
+              git checkout -q -B dist FETCH_HEAD
+              mkdir -p upload
+              cp "$APK" "upload/${ID}.apk"
+              cp "$APK" app-release.apk
+              printf '{"build_id":"%s","ok":true,"bytes":%s,"finished":"%s"}\n' \
+                "$ID" "$BYTES" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > status.json
+              rm -f "upload/${ID}.zip"
+              grep -vx "$ID" upload/order.txt 2>/dev/null > /tmp/order.tmp || true
+              echo "$ID" >> /tmp/order.tmp
+              tail -n 5 /tmp/order.tmp > upload/order.txt
+              for f in upload/*.apk; do
+                [ -e "$f" ] || continue
+                grep -qx "$(basename "$f" .apk)" upload/order.txt || rm -f "$f"
+              done
+              if publish; then
+                echo "Pushed on attempt $attempt"
+                break
+              fi
+              if [ "$attempt" = "3" ]; then
+                echo "::error::Could not publish the APK after three attempts."
+                exit 1
+              fi
+            done
+          fi
+          echo "Published $(du -h "upload/${ID}.apk" | cut -f1) as upload/${ID}.apk; APKs kept: $(ls upload/*.apk 2>/dev/null | wc -l)"
+
+
+      - name: Publish the build log to the dist branch
+        if: always()
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -uo pipefail
+          publish_log() {
+            LOGF=/tmp/apkforge.log
+            if [ ! -f "$LOGF" ]; then
+              echo "No build log was captured."
+              return 0
+            fi
+            ID="$BUILD_ID"
+            STATUS="${{ job.status }}"
+            STEP="$(grep -o '=== step: .* ===' "$LOGF" 2>/dev/null | tail -n1 | sed 's/^=== step: //; s/ ===$//')"
+            [ -n "${STEP:-}" ] || STEP="-"
+            TMP="$(mktemp -d)" || return 0
+            cd "$TMP" || return 0
+            git init -q . || return 0
+            git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" || return 0
+            if git fetch -q --depth=1 origin dist; then
+              git checkout -q -B dist FETCH_HEAD || return 0
+            else
+              git checkout -q --orphan dist || return 0
+            fi
+            mkdir -p upload || return 0
+            {
+              echo "# build ${ID}"
+              echo "# status ${STATUS}"
+              echo "# step ${STEP}"
+              tail -n 300 "$LOGF"
+            } > "upload/${ID}.log"
+            {
+              echo "# build ${ID}"
+              echo "# status ${STATUS}"
+              echo "# step ${STEP}"
+              tail -n 5000 "$LOGF"
+            } > "upload/${ID}-full.log"
+            cp "upload/${ID}.log" log.txt
+            ORDER=upload/log-order.txt
+            touch "$ORDER"
+            grep -vx "$ID" "$ORDER" > /tmp/logorder.tmp || true
+            echo "$ID" >> /tmp/logorder.tmp
+            tail -n 5 /tmp/logorder.tmp > "$ORDER"
+            for f in upload/*.log; do
+              [ -e "$f" ] || continue
+              BASE="$(basename "$f" .log)"
+              case "$BASE" in
+                *-full) KEEP="${BASE%-full}" ;;
+                *) KEEP="$BASE" ;;
+              esac
+              grep -qx "$KEEP" "$ORDER" || rm -f "$f"
+            done
+            git add -A || return 0
+            if git diff --cached --quiet; then
+              echo "The log on dist is already up to date."
+              return 0
+            fi
+            git -c user.name=apk-forge -c user.email=actions@users.noreply.github.com commit -q -m "log ${ID}" || return 0
+            for attempt in 1 2 3; do
+              if git push -q origin dist; then
+                echo "Published the build log for ${ID}."
+                return 0
+              fi
+              echo "Log push was rejected; refreshing dist and trying again"
+              sleep $((attempt * 3))
+              git fetch -q --depth=1 origin dist || return 0
+              git checkout -q -B dist FETCH_HEAD || return 0
+              git add -A || return 0
+              git -c user.name=apk-forge -c user.email=actions@users.noreply.github.com commit -q -m "log ${ID} (retry ${attempt})" || true
+            done
+            echo "Could not publish the build log after three attempts."
+            return 0
+          }
+          publish_log || true
+          echo "::warning::The build log was not published (see the lines above). The build result is unaffected."
+          exit 0
